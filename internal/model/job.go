@@ -41,7 +41,8 @@ type Job struct {
 	ID            string            `json:"job_id"`
 	Type          JobType           `json:"type"`
 	DueAtMs       int64             `json:"due_at_ms"`
-	IntervalMs    int64             `json:"interval_ms,omitempty"` // Only for recurring jobs
+	IntervalMs    int64             `json:"interval_ms,omitempty"` // Only for recurring/drip jobs
+	QueueName     string            `json:"queue_name,omitempty"`  // Only for drip jobs
 	Attempt       int               `json:"attempt"`
 	MaxAttempts   int               `json:"max_attempts"`
 	BackoffBaseMs int64             `json:"backoff_base_ms"`
@@ -238,7 +239,9 @@ func (r *CreateDripRequest) IntervalMs() int64 {
 
 // NewDripJob creates a new drip job. dueAtMs is supplied by the store after
 // atomically reserving the queue slot; pass 0 here and the store will fill it.
-func NewDripJob(id string, req *CreateDripRequest, dueAtMs int64, defaultTimeoutMs int) *Job {
+// queueName and intervalMs are stored on the job so the executor can re-enqueue
+// it after a successful execution using the drip queue's slot-reservation logic.
+func NewDripJob(id string, req *CreateDripRequest, dueAtMs int64, queueName string, defaultTimeoutMs int) *Job {
 	retry := req.Retry
 	if retry == nil {
 		retry = DefaultRetryConfig()
@@ -254,6 +257,8 @@ func NewDripJob(id string, req *CreateDripRequest, dueAtMs int64, defaultTimeout
 		ID:            id,
 		Type:          JobTypeDrip,
 		DueAtMs:       dueAtMs,
+		IntervalMs:    req.IntervalMs(),
+		QueueName:     queueName,
 		Attempt:       0,
 		MaxAttempts:   retry.MaxAttempts,
 		BackoffBaseMs: retry.BackoffBaseMs,

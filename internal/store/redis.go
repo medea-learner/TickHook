@@ -255,6 +255,10 @@ func (s *RedisStore) serializeJob(job *model.Job) (map[string]any, error) {
 		data["interval_ms"] = strconv.FormatInt(job.IntervalMs, 10)
 	}
 
+	if job.QueueName != "" {
+		data["queue_name"] = job.QueueName
+	}
+
 	if job.Headers != nil {
 		headersJSON, err := json.Marshal(job.Headers)
 		if err != nil {
@@ -335,6 +339,10 @@ func (s *RedisStore) deserializeJob(data map[string]string) (*model.Job, error) 
 		if err != nil {
 			return nil, fmt.Errorf("invalid interval_ms: %w", err)
 		}
+	}
+
+	if queueName, ok := data["queue_name"]; ok && queueName != "" {
+		job.QueueName = queueName
 	}
 
 	if headersJSON, ok := data["headers_json"]; ok && headersJSON != "" {

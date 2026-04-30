@@ -228,6 +228,24 @@ func (e *Executor) handleExecutionSuccess(ctx context.Context, job *model.Job) {
 		return
 	}
 
+	if job.Type == model.JobTypeDrip {
+		// Drip job: re-enqueue via the queue's slot-reservation Lua script so
+		// the queue tail is advanced correctly and the interval is respected.
+		job.Attempt = 0
+		job.LastError = ""
+		job.LastHTTPCode = 0
+		job.UpdatedAtMs = util.NowMs()
+		job.Status = model.JobStatusPending
+
+		if err := e.store.EnqueueDripJob(ctx, job, job.QueueName, job.IntervalMs); err != nil {
+			logger.Error("Failed to re-enqueue drip job", "error", err)
+			return
+		}
+
+		logger.Info("Drip job re-enqueued", "queue", job.QueueName, "next_due_at_ms", job.DueAtMs)
+		return
+	}
+
 	// Recurring job: schedule next execution
 	// PRD Reference: Section 13 - Recurring Jobs (Fixed interval scheduling)
 	// Schedule is computed from the previously scheduled due_at, not completion time

@@ -119,7 +119,7 @@ func (s *Server) handleCreateDrip(w http.ResponseWriter, r *http.Request) {
 	jobID := uuid.New().String()
 
 	// Build the job (DueAtMs will be filled in by EnqueueDripJob).
-	job := model.NewDripJob(jobID, &req, 0, s.cfg.DefaultTimeoutMs)
+	job := model.NewDripJob(jobID, &req, 0, queueName, s.cfg.DefaultTimeoutMs)
 
 	if err := s.store.EnqueueDripJob(ctx, job, queueName, intervalMs); err != nil {
 		s.logger.Error("Failed to enqueue drip job", "error", err, "queue", queueName)
