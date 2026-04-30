@@ -59,6 +59,15 @@ func (m *mockStore) AddToSchedule(ctx context.Context, jobID string, dueAtMs int
 	return nil
 }
 
+func (m *mockStore) EnqueueDripJob(ctx context.Context, job *model.Job, queueName string, intervalMs int64) error {
+	// Simulate slot assignment: just use the current time.
+	if job.DueAtMs == 0 {
+		job.DueAtMs = 1 // non-zero sentinel for tests
+	}
+	m.jobs[job.ID] = job
+	return nil
+}
+
 func (m *mockStore) Close() error {
 	return nil
 }

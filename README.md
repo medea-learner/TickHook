@@ -53,6 +53,7 @@ TickHook is deliberately small: timestamps, intervals, HTTP. That's it.
 |----------|---------|
 | **Scheduled notifications** | "Send newsletter daily at user's preferred time" |
 | **Drip campaigns** | "Email 1 now, Email 2 tomorrow 8 AM, Email 3 in 3 days" |
+| **Rate-limited delivery** | "Send 500 emails through Listmonk, one every 20 seconds, without triggering SMTP limits" |
 | **Retry failed integrations** | "Webhook failed? Retry in 5 minutes with backoff" |
 | **Expirations** | "Revoke access token at midnight" |
 | **Reminders** | "Notify user 30 minutes before event" |
@@ -209,6 +210,10 @@ TickHook maintains a time-ordered list of jobs in Redis:
 | **One-shot** | Executes once, deleted on success, kept on failure for inspection |
 | **Recurring** | Executes repeatedly at fixed intervals, always schedules next run |
 
+### Drip Queue (Leaky Bucket)
+
+See the [Drip Queue](#drip-queue) section below for full details on rate-limited, evenly-spaced delivery.
+
 ### Retry Logic
 
 Backoff: `base_ms * 2^(attempt-1)` + random jitter (0-250ms), capped at 10 minutes.
@@ -219,6 +224,125 @@ TickHook prevents overwhelming external APIs:
 
 - `--max-inflight`: Total concurrent webhooks (default: 200)
 - `--max-per-domain`: Per destination domain (default: 5)
+
+---
+
+## Drip Queue
+
+### Feature Overview
+
+The Drip Queue implements a **leaky-bucket** delivery model: instead of firing all pending webhooks at once and hoping the downstream service keeps up, TickHook spaces them out by a fixed `interval`. Every request that joins the same queue takes the next available slot — so a burst of 500 enqueued requests becomes a calm, predictable stream of one call every 20 seconds.
+
+This is particularly useful when calling services with hard rate limits you cannot control, such as:
+
+- **SMTP relays** (Listmonk, Mailgun SMTP, Postmark) that throttle by connections-per-second
+- **Third-party REST APIs** that enforce per-minute quotas
+- **Webhooks into legacy systems** that cannot handle concurrent load
+
+Because the spacing is enforced server-side, callers can submit requests as fast as they like. TickHook absorbs the burst and releases the work at the pace the downstream service can sustain.
+
+---
+
+### How It Works (Technical)
+
+Slot reservation is handled by an **atomic Redis Lua script** that runs inside a single round-trip. When a request arrives for a named queue, the script:
+
+1. Reads the timestamp of the last reserved slot for that queue.
+2. Calculates `next_slot = max(now, last_slot) + interval`.
+3. Atomically writes `next_slot` back as the new tail of the queue.
+4. Returns `next_slot` as the scheduled execution time for this request.
+
+Because the Lua script executes atomically, two concurrent API requests targeting the same queue will always receive strictly sequential, non-overlapping slots — no race conditions, no double-booking, no locking required on the application side.
+
+---
+
+### API Reference
+
+#### `POST /v1/jobs/drip`
+
+Enqueues a webhook into a named drip queue. The execution time is calculated automatically based on the current queue tail and the requested interval.
+
+**Authentication:** `Authorization: Bearer <token>` (required on all `/v1/` endpoints)
+
+**Request body (JSON):**
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `interval` | string | Yes | Minimum gap between consecutive executions. Accepts Go duration strings: `"500ms"`, `"20s"`, `"1m"`, `"2h"`. |
+| `queue_name` | string | No | Logical name for the drip queue. Defaults to the hostname extracted from the webhook URL. Use explicit names when you want independent throttling for logically distinct streams (e.g. `"transactional"` vs `"marketing"`). |
+| `webhook` | object | Yes | Standard webhook configuration — same fields as one-shot and recurring jobs (`url`, `method`, `headers`, `body`, `timeout_ms`). |
+
+**Response:**
+
+Returns the created job object, including the calculated `execute_at` timestamp showing exactly when this slot will fire.
+
+```json
+{
+  "job_id": "550e8400-e29b-41d4-a716-446655440000",
+  "queue_name": "smtp.listmonk.internal",
+  "execute_at": "2026-04-30T12:03:00Z",
+  "status": "scheduled"
+}
+```
+
+---
+
+### Example Usage
+
+Enqueue a transactional email notification via Listmonk, throttled to one delivery every 20 seconds:
+
+```bash
+curl -X POST http://localhost:8080/v1/jobs/drip \
+  -H "Authorization: Bearer my-secret-token" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "interval": "20s",
+    "queue_name": "listmonk-transactional",
+    "webhook": {
+      "url": "https://listmonk.internal/api/tx",
+      "method": "POST",
+      "headers": {
+        "X-Listmonk-Key": "abc123"
+      },
+      "body": {
+        "subscriber_email": "user@example.com",
+        "template_id": 7,
+        "data": { "name": "Alice" }
+      }
+    }
+  }'
+```
+
+To use **separate throttle budgets** for different email streams, simply use a different `queue_name` for each. The `"marketing"` queue and the `"transactional"` queue each maintain their own independent tail pointer, so they do not share slots or interfere with each other.
+
+---
+
+### Scheduling Logic
+
+The slot for each incoming request is calculated deterministically based on queue state, not on the wall-clock time of receipt:
+
+```
+next_slot = max(now_ms, queue_tail_ms) + interval_ms
+```
+
+This means:
+
+- **The first request** into an empty queue is scheduled for `now + interval` (fires almost immediately on the next scheduler tick).
+- **Subsequent requests** always extend the tail by exactly one `interval`, regardless of when they were submitted.
+
+**Concrete example** with `interval = 20s` and 10 requests submitted simultaneously:
+
+| Request # | Scheduled offset from now |
+|-----------|--------------------------|
+| 1st | +20s |
+| 2nd | +40s |
+| 3rd | +60s |
+| … | … |
+| 10th | +200s |
+
+The 10th request fires at `now + 200s` whether it arrived at the same moment as the 1st or five minutes later — the queue tail is what matters, not the submission time. This guarantee means callers never need to implement their own backpressure or sleep logic; they can enqueue at full speed and trust TickHook to pace delivery correctly.
+
+---
 
 ## Installation
 
@@ -335,11 +459,12 @@ All endpoints require `Authorization: Bearer <token>`.
 |--------|----------|-------------|
 | POST | `/v1/jobs/one-shot` | Create one-shot job |
 | POST | `/v1/jobs/recurring` | Create recurring job |
+| POST | `/v1/jobs/drip` | Enqueue into a rate-limited drip queue |
 | GET | `/v1/jobs/{job_id}` | Get job details |
 | DELETE | `/v1/jobs/{job_id}` | Cancel/delete job |
 | GET | `/health` | Health check (no auth) |
 
-See [docs/API.md](docs/API.md) for complete request/response examples.
+See the [Drip Queue](#drip-queue) section for full drip queue documentation, and [docs/API.md](docs/API.md) for complete request/response examples of all endpoints.
 
 ## Documentation
 

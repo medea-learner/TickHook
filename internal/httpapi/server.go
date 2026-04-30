@@ -67,6 +67,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	// Job endpoints
 	mux.HandleFunc("POST /v1/jobs/one-shot", s.handleCreateOneShot)
 	mux.HandleFunc("POST /v1/jobs/recurring", s.handleCreateRecurring)
+	mux.HandleFunc("POST /v1/jobs/drip", s.handleCreateDrip)
 	mux.HandleFunc("GET /v1/jobs/{job_id}", s.handleGetJob)
 	mux.HandleFunc("DELETE /v1/jobs/{job_id}", s.handleDeleteJob)
 }

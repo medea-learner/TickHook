@@ -8,11 +8,39 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 
 	"github.com/cr0hn/tickhook/internal/model"
 )
+
+// dripSlotScript atomically advances a drip-queue's tail pointer and returns
+// the reserved slot for the incoming job.
+//
+// KEYS[1] – the tail key  (e.g. "tickhook:drip:tail:<queueName>")
+// ARGV[1] – current time in milliseconds (now_ms)
+// ARGV[2] – minimum spacing between jobs in milliseconds (interval_ms)
+//
+// Returns the integer millisecond timestamp the caller should use as due_at_ms.
+var dripSlotScript = redis.NewScript(`
+local tail_key  = KEYS[1]
+local now_ms    = tonumber(ARGV[1])
+local interval  = tonumber(ARGV[2])
+
+local current = redis.call('GET', tail_key)
+local tail
+if current == false then
+    -- No previous slot: initialise so the first job fires immediately.
+    tail = now_ms - interval
+else
+    tail = tonumber(current)
+end
+
+local slot = math.max(now_ms, tail + interval)
+redis.call('SET', tail_key, slot)
+return slot
+`)
 
 // ErrJobNotFound is returned when a job is not found.
 var ErrJobNotFound = errors.New("job not found")
@@ -148,6 +176,51 @@ func (s *RedisStore) AddToSchedule(ctx context.Context, jobID string, dueAtMs in
 	if err != nil {
 		return fmt.Errorf("failed to add to schedule: %w", err)
 	}
+	return nil
+}
+
+// dripTailKey returns the Redis key that tracks the latest reserved slot for
+// a drip queue. Format: "<namespace>:drip:tail:<queueName>"
+func (s *RedisStore) dripTailKey(queueName string) string {
+	return fmt.Sprintf("%s:drip:tail:%s", s.namespace, queueName)
+}
+
+// EnqueueDripJob implements Store.EnqueueDripJob.
+// It runs a Lua script to atomically compute and reserve the next slot, then
+// stores the job hash and schedules it in the ZSET in a single pipeline.
+func (s *RedisStore) EnqueueDripJob(ctx context.Context, job *model.Job, queueName string, intervalMs int64) error {
+	nowMs := time.Now().UTC().UnixMilli()
+
+	// Atomically advance the queue tail and obtain this job's firing slot.
+	slotRaw, err := dripSlotScript.Run(
+		ctx, s.client,
+		[]string{s.dripTailKey(queueName)},
+		nowMs,
+		intervalMs,
+	).Int64()
+	if err != nil {
+		return fmt.Errorf("failed to reserve drip slot: %w", err)
+	}
+
+	// Stamp the job with the reserved slot.
+	job.DueAtMs = slotRaw
+
+	// Persist the job and add it to the schedule atomically.
+	jobData, err := s.serializeJob(job)
+	if err != nil {
+		return fmt.Errorf("failed to serialize drip job: %w", err)
+	}
+
+	pipe := s.client.TxPipeline()
+	pipe.HSet(ctx, s.jobKey(job.ID), jobData)
+	pipe.ZAdd(ctx, s.schedulesKey(), redis.Z{
+		Score:  float64(slotRaw),
+		Member: job.ID,
+	})
+	if _, err = pipe.Exec(ctx); err != nil {
+		return fmt.Errorf("failed to store drip job: %w", err)
+	}
+
 	return nil
 }
 

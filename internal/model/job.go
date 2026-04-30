@@ -16,6 +16,7 @@ type JobType string
 const (
 	JobTypeOneShot   JobType = "one_shot"
 	JobTypeRecurring JobType = "recurring"
+	JobTypeDrip      JobType = "drip"
 )
 
 // JobStatus represents the current status of a job.
@@ -191,6 +192,80 @@ func (r *CreateRecurringRequest) Validate(defaultTimeoutMs int) error {
 	}
 
 	return nil
+}
+
+// CreateDripRequest is the request body for creating a drip-queue job.
+// The interval field accepts Go duration strings (e.g. "20s", "5m", "1h").
+// If queue_name is omitted the destination domain is used as the queue key.
+type CreateDripRequest struct {
+	Interval  string        `json:"interval"`
+	QueueName string        `json:"queue_name,omitempty"`
+	Webhook   WebhookConfig `json:"webhook"`
+	Retry     *RetryConfig  `json:"retry,omitempty"`
+}
+
+// Validate validates a CreateDripRequest.
+func (r *CreateDripRequest) Validate(defaultTimeoutMs int) error {
+	if r.Interval == "" {
+		return errors.New("interval is required (e.g. \"20s\", \"5m\")")
+	}
+	d, err := time.ParseDuration(r.Interval)
+	if err != nil {
+		return fmt.Errorf("interval is invalid (use Go duration format e.g. 20s, 5m): %w", err)
+	}
+	if d <= 0 {
+		return errors.New("interval must be positive")
+	}
+
+	if err := r.Webhook.Validate(defaultTimeoutMs); err != nil {
+		return err
+	}
+
+	if r.Retry != nil {
+		if err := r.Retry.Validate(); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// IntervalMs returns the interval parsed as milliseconds.
+func (r *CreateDripRequest) IntervalMs() int64 {
+	d, _ := time.ParseDuration(r.Interval)
+	return d.Milliseconds()
+}
+
+// NewDripJob creates a new drip job. dueAtMs is supplied by the store after
+// atomically reserving the queue slot; pass 0 here and the store will fill it.
+func NewDripJob(id string, req *CreateDripRequest, dueAtMs int64, defaultTimeoutMs int) *Job {
+	retry := req.Retry
+	if retry == nil {
+		retry = DefaultRetryConfig()
+	}
+
+	now := time.Now().UTC().UnixMilli()
+	timeoutMs := req.Webhook.TimeoutMs
+	if timeoutMs <= 0 {
+		timeoutMs = defaultTimeoutMs
+	}
+
+	return &Job{
+		ID:            id,
+		Type:          JobTypeDrip,
+		DueAtMs:       dueAtMs,
+		Attempt:       0,
+		MaxAttempts:   retry.MaxAttempts,
+		BackoffBaseMs: retry.BackoffBaseMs,
+		URL:           req.Webhook.URL,
+		Method:        req.Webhook.Method,
+		Headers:       req.Webhook.Headers,
+		Body:          req.Webhook.Body,
+		TimeoutMs:     timeoutMs,
+		CreatedAtMs:   now,
+		UpdatedAtMs:   now,
+		Status:        JobStatusPending,
+	}
 }
 
 // DefaultRetryConfig returns default retry configuration.

@@ -33,6 +33,16 @@ type Store interface {
 	// AddToSchedule adds a job to the schedule ZSET with the given due time.
 	AddToSchedule(ctx context.Context, jobID string, dueAtMs int64) error
 
+	// EnqueueDripJob atomically reserves the next available slot in a drip
+	// queue, updates job.DueAtMs to that slot, then persists the job and
+	// adds it to the schedule ZSET.
+	//
+	// The slot is computed as: max(now, tail + intervalMs)
+	// where tail is the most recently reserved slot for queueName.
+	// This guarantees that concurrent callers each receive a unique,
+	// sequentially-spaced slot even under high concurrency.
+	EnqueueDripJob(ctx context.Context, job *model.Job, queueName string, intervalMs int64) error
+
 	// Close closes the store connection.
 	Close() error
 
