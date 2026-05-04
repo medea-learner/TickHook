@@ -22,22 +22,28 @@ import (
 // ARGV[1] – current time in milliseconds (now_ms)
 // ARGV[2] – minimum spacing between jobs in milliseconds (interval_ms)
 //
-// Returns the integer millisecond timestamp the caller should use as due_at_ms.
+// Slot formula: max(now, tail) + interval
+//
+// "tail" is the scheduled fire time of the last job in the queue.
+// If the queue is empty (no tail key), tail is initialised to now so that
+// the first job fires at now + interval (not immediately).
+// If the queue is idle (tail is in the past), max(now, tail) = now,
+// so the job fires at now + interval regardless of the stale tail.
 var dripSlotScript = redis.NewScript(`
-local tail_key  = KEYS[1]
-local now_ms    = tonumber(ARGV[1])
-local interval  = tonumber(ARGV[2])
+local tail_key = KEYS[1]
+local now_ms   = tonumber(ARGV[1])
+local interval = tonumber(ARGV[2])
 
 local current = redis.call('GET', tail_key)
 local tail
 if current == false then
-    -- No previous slot: initialise so the first job fires immediately.
-    tail = now_ms - interval
+    -- Fresh queue: initialise tail to now so the first job fires at now+interval.
+    tail = now_ms
 else
     tail = tonumber(current)
 end
 
-local slot = math.max(now_ms, tail + interval)
+local slot = math.max(now_ms, tail) + interval
 redis.call('SET', tail_key, slot)
 return slot
 `)
@@ -186,8 +192,12 @@ func (s *RedisStore) dripTailKey(queueName string) string {
 }
 
 // EnqueueDripJob implements Store.EnqueueDripJob.
-// It runs a Lua script to atomically compute and reserve the next slot, then
-// stores the job hash and schedules it in the ZSET in a single pipeline.
+// It runs the dripSlotScript to atomically compute and reserve the next slot,
+// then stores the job hash and schedules it in the ZSET in a single pipeline.
+//
+// Slot formula: max(now, queue_tail) + interval
+// Each job fires `interval` after the previous job in the queue (or after now
+// if the queue is idle), not `interval` after its own submission time.
 func (s *RedisStore) EnqueueDripJob(ctx context.Context, job *model.Job, queueName string, intervalMs int64) error {
 	nowMs := time.Now().UTC().UnixMilli()
 

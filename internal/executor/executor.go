@@ -229,20 +229,11 @@ func (e *Executor) handleExecutionSuccess(ctx context.Context, job *model.Job) {
 	}
 
 	if job.Type == model.JobTypeDrip {
-		// Drip job: re-enqueue via the queue's slot-reservation Lua script so
-		// the queue tail is advanced correctly and the interval is respected.
-		job.Attempt = 0
-		job.LastError = ""
-		job.LastHTTPCode = 0
-		job.UpdatedAtMs = util.NowMs()
-		job.Status = model.JobStatusPending
-
-		if err := e.store.EnqueueDripJob(ctx, job, job.QueueName, job.IntervalMs); err != nil {
-			logger.Error("Failed to re-enqueue drip job", "error", err)
-			return
+		// Drip jobs are one-shot: the interval only controls how far apart
+		// jobs are spaced in the queue at enqueue time. Once executed, delete.
+		if err := e.store.DeleteJob(ctx, job.ID); err != nil {
+			logger.Error("Failed to delete drip job after success", "error", err)
 		}
-
-		logger.Info("Drip job re-enqueued", "queue", job.QueueName, "next_due_at_ms", job.DueAtMs)
 		return
 	}
 
